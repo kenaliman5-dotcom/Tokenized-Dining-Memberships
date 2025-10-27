@@ -11,6 +11,8 @@
 (define-constant err-insufficient-payment (err u105))
 (define-constant err-restaurant-not-found (err u106))
 (define-constant err-membership-expired (err u107))
+(define-constant err-cannot-refer-self (err u108))
+(define-constant err-referrer-not-member (err u109))
 
 (define-data-var last-token-id uint u0)
 
@@ -53,6 +55,15 @@
     private-menu: bool,
     price-lock: bool,
     discount-percent: uint
+  }
+)
+
+(define-map referral-rewards
+  { token-id: uint }
+  {
+    total-referrals: uint,
+    bonus-duration: uint,
+    bonus-benefits: uint
   }
 )
 
@@ -308,4 +319,71 @@
     restaurant-ref (map-get? restaurants { restaurant-id: (get restaurant-id restaurant-ref) })
     none
   )
+)
+
+(define-public (mint-membership-with-referral 
+  (restaurant-id uint) 
+  (tier uint) 
+  (recipient principal) 
+  (referrer-token-id uint)
+)
+  (let (
+    (token-id (+ (var-get last-token-id) u1))
+    (restaurant (unwrap! (map-get? restaurants { restaurant-id: restaurant-id }) err-restaurant-not-found))
+    (tier-data (unwrap! (map-get? membership-tiers { restaurant-id: restaurant-id, tier: tier }) err-invalid-tier))
+    (current-block stacks-block-height)
+    (referrer-membership (unwrap! (map-get? membership-data { token-id: referrer-token-id }) err-referrer-not-member))
+    (referrer-owner (get owner referrer-membership))
+    (existing-rewards (default-to 
+      { total-referrals: u0, bonus-duration: u0, bonus-benefits: u0 }
+      (map-get? referral-rewards { token-id: referrer-token-id })
+    ))
+    (reward-duration u144)
+    (reward-benefits u1)
+  )
+    (asserts! (not (is-eq recipient referrer-owner)) err-cannot-refer-self)
+    (asserts! (is-eq restaurant-id (get restaurant-id referrer-membership)) err-restaurant-not-found)
+    (asserts! (< current-block (get expires-at referrer-membership)) err-membership-expired)
+    (asserts! (get active restaurant) err-not-authorized)
+    (asserts! (>= (stx-get-balance tx-sender) (get price tier-data)) err-insufficient-payment)
+    (try! (stx-transfer? (get price tier-data) tx-sender (get owner restaurant)))
+    (try! (nft-mint? dining-membership token-id recipient))
+    (map-set membership-data
+      { token-id: token-id }
+      {
+        restaurant-id: restaurant-id,
+        owner: recipient,
+        tier: tier,
+        issued-at: current-block,
+        expires-at: (+ current-block (get duration tier-data)),
+        benefits-used: u0,
+        max-benefits: (get max-benefits tier-data)
+      }
+    )
+    (map-set membership-data
+      { token-id: referrer-token-id }
+      (merge referrer-membership { 
+        expires-at: (+ (get expires-at referrer-membership) reward-duration),
+        max-benefits: (+ (get max-benefits referrer-membership) reward-benefits)
+      })
+    )
+    (map-set referral-rewards
+      { token-id: referrer-token-id }
+      {
+        total-referrals: (+ (get total-referrals existing-rewards) u1),
+        bonus-duration: (+ (get bonus-duration existing-rewards) reward-duration),
+        bonus-benefits: (+ (get bonus-benefits existing-rewards) reward-benefits)
+      }
+    )
+    (map-set restaurants
+      { restaurant-id: restaurant-id }
+      (merge restaurant { total-memberships: (+ (get total-memberships restaurant) u1) })
+    )
+    (var-set last-token-id token-id)
+    (ok token-id)
+  )
+)
+
+(define-read-only (get-referral-stats (token-id uint))
+  (map-get? referral-rewards { token-id: token-id })
 )
